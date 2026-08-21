@@ -14,43 +14,60 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: taskmaster <config.yaml>")
+	if err := run(); err != nil {
+		log.Print(err)
 		os.Exit(1)
 	}
+}
+
+func run() error {
+	if len(os.Args) < 2 {
+		return fmt.Errorf("usage: taskmaster <config.yaml>")
+	}
 	configPath := os.Args[1]
-	//infrastructure
+
 	logger, err := logging.NewLogger("taskmaster.log")
 	if err != nil {
-		log.Fatalf("failed to create logger: %v", err)
+		return fmt.Errorf("failed to create logger: %w", err)
 	}
 	defer logger.Close()
 
-	runner := executor.NewRunner()
-	repo := yamlconfig.NewRepository()
+	service := application.NewService(
+		executor.NewRunner(),
+		yamlconfig.NewRepository(),
+		logger,
+		configPath,
+	)
+	defer service.Shutdown()
 
-	// applicaiton
-	service := application.NewService(runner, repo, logger, configPath)
-
-	// load config initial
 	if err := service.ReloadConfig(context.TODO()); err != nil {
-		log.Fatalf("failed to load config: %v", err)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	// SIGHUP para reload
+	// SIGHUP para reload, SIGINT/SIGTERM para apagar limpio
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGHUP)
+	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+
+	done := make(chan struct{})
 	go func() {
-		for range sigs {
-			logger.Info("SIGHUP received, reloading config")
-			if err := service.ReloadConfig(context.TODO()); err != nil {
-				logger.Error("reaload failed: %v", err)
+		for sig := range sigs {
+			switch sig {
+			case syscall.SIGHUP:
+				logger.Info("SIGHUP received, reloading config")
+				if err := service.ReloadConfig(context.TODO()); err != nil {
+					logger.Error("reload failed: %v", err)
+				}
+			case syscall.SIGINT, syscall.SIGTERM:
+				logger.Info("shutting down")
+				close(done)
+				return
 			}
 		}
 	}()
 
 	logger.Info("taskmaster started with config: %v", configPath)
-	//TODO iniciarl shell interactiva(interface/cli)
-	// por ahora bloquea para que no salga
-	select {}
+	//TODO iniciar shell interactiva (interface/cli)
+	// por ahora bloquea hasta recibir SIGINT/SIGTERM
+	<-done
+	return nil
 }
