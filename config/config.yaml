@@ -1,0 +1,13 @@
+programs:
+  sleeper:
+    cmd: "sleep 30"
+    numprocs: 2
+    autostart: true
+    autorestart: unexpected
+    exitcodes: [0]
+    starttime: 1
+    startretries: 3
+    stopsignal: TERM
+    stoptime: 10
+    stdout: /tmp/sleeper.out
+    stderr: /tmp/sleeper.err

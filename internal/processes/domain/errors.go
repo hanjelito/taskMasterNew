@@ -7,4 +7,5 @@ var (
 	ErrProgramAlreadyRunning = errors.New("program already running")
 	ErrProgramNotRunning     = errors.New("program not running")
 	ErrInvalidConfig         = errors.New("invalid configuration")
+	ErrShuttingDown          = errors.New("taskmaster is shutting down")
 )

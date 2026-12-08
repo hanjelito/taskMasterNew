@@ -1,7 +1,9 @@
 package yamlconfig
 
 import (
+	"fmt"
 	"os"
+	"strings"
 
 	"taskmaster/internal/processes/domain"
 
@@ -22,12 +24,16 @@ func (r *Repository) Load(configPath string) ([]domain.Program, error) {
 
 	var config ConfigFile
 	if err := yaml.Unmarshal(data, &config); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidConfig, err)
 	}
 
 	var programs []domain.Program
 	for name, raw := range config.Programs {
-		programs = append(programs, toDomain(name, raw))
+		p := toDomain(name, raw)
+		if err := domain.Validate(p); err != nil {
+			return nil, err
+		}
+		programs = append(programs, p)
 	}
 	return programs, nil
 }
@@ -42,7 +48,7 @@ func toDomain(name string, raw ProgramYAML) domain.Program {
 		ExitCodes:    raw.ExitCodes,
 		StartTime:    valOrDefault(raw.StartTime, 1),
 		StartRetries: valOrDefault(raw.StartRetries, 3),
-		StopSignal:   strOrDefault(raw.StopSignal, "TERM"),
+		StopSignal:   normalizeSignal(strOrDefault(raw.StopSignal, "TERM")),
 		StopTime:     valOrDefault(raw.StopTime, 10),
 		Stdout:       strOrDefault(raw.Stdout, ""),
 		Stderr:       strOrDefault(raw.Stderr, ""),
@@ -55,6 +61,11 @@ func toDomain(name string, raw ProgramYAML) domain.Program {
 	}
 
 	return p
+}
+
+// normalizeSignal accepts "term", "SIGTERM" or "TERM" and returns "TERM".
+func normalizeSignal(sig string) string {
+	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(sig)), "SIG")
 }
 
 func valOrDefault(ptr *int, def int) int {

@@ -2,7 +2,9 @@ package application
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -15,6 +17,15 @@ type Service struct {
 	repository domain.ProgramRepository
 	logger     Logger
 	configPath string
+
+	// opMu serialises control operations (start, stop, restart, reload)
+	// for their whole duration, so that e.g. a reload from the shell, a
+	// SIGHUP reload and a start never interleave halfway through. It is
+	// always taken before mu, and never by the supervisor goroutines, so
+	// waiting for an instance to stop while holding it is safe. GetStatus
+	// only takes mu and stays responsive during long operations.
+	opMu     sync.Mutex
+	shutdown bool // set by Shutdown under opMu; no operation runs after it
 
 	mu        sync.Mutex
 	programs  map[string]domain.Program
@@ -53,6 +64,17 @@ func NewService(
 }
 
 func (s *Service) StartProgram(ctx context.Context, name string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.startProgram(name)
+}
+
+// startProgram launches every instance of name that is not already
+// supervised. The caller must hold opMu.
+func (s *Service) startProgram(name string) error {
+	if s.shutdown {
+		return domain.ErrShuttingDown
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -61,15 +83,18 @@ func (s *Service) StartProgram(ctx context.Context, name string) error {
 		return domain.ErrProgramNotFound
 	}
 
+	launched := 0
 	for i := 0; i < program.NumProcs; i++ {
-		instanceName := fmt.Sprintf("%s-%d", name, i)
+		instanceName := instanceNameFor(name, i)
 		if _, running := s.cancels[instanceName]; running {
 			continue
 		}
+		launched++
 
 		s.instances[instanceName] = &domain.ProcessInstance{
 			ProgramName:  name,
 			InstanceName: instanceName,
+			State:        domain.ProcessStarting,
 		}
 
 		instCtx, cancel := context.WithCancel(s.ctx)
@@ -80,17 +105,35 @@ func (s *Service) StartProgram(ctx context.Context, name string) error {
 		s.wg.Add(1)
 		go s.runInstance(instCtx, cancel, doneCh, program, instanceName)
 	}
+	if launched == 0 {
+		return domain.ErrProgramAlreadyRunning
+	}
+	s.logger.Info("%s: start requested (%d instance(s))", name, launched)
 	return nil
 }
 
-// StopProgram cancels every running instance of name and blocks until each
-// one has actually finished shutting down (or ctx is cancelled first). It
-// does not hold s.mu while waiting, so other Service calls stay unblocked.
+func instanceNameFor(program string, i int) string {
+	return fmt.Sprintf("%s-%d", program, i)
+}
+
 func (s *Service) StopProgram(ctx context.Context, name string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.stopProgram(ctx, name)
+}
+
+// stopProgram cancels every running instance of name and waits for each
+// to exit (or ctx to end). It does not hold mu while waiting. The caller
+// must hold opMu.
+func (s *Service) stopProgram(ctx context.Context, name string) error {
 	doneChs, err := s.cancelInstances(name)
 	if err != nil {
 		return err
 	}
+	if len(doneChs) == 0 {
+		return domain.ErrProgramNotRunning
+	}
+	s.logger.Info("%s: stop requested", name)
 
 	for _, doneCh := range doneChs {
 		select {
@@ -102,8 +145,6 @@ func (s *Service) StopProgram(ctx context.Context, name string) error {
 	return nil
 }
 
-// cancelInstances signals every running instance of name to stop and returns
-// their completion channels, without waiting for them.
 func (s *Service) cancelInstances(name string) ([]chan struct{}, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -130,10 +171,13 @@ func (s *Service) cancelInstances(name string) ([]chan struct{}, error) {
 // RestartProgram stops the program's instances, waits for them to fully
 // exit (via StopProgram), and starts fresh ones in their place.
 func (s *Service) RestartProgram(ctx context.Context, name string) error {
-	if err := s.StopProgram(ctx, name); err != nil {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.stopProgram(ctx, name); err != nil && !errors.Is(err, domain.ErrProgramNotRunning) {
 		return err
 	}
-	return s.StartProgram(ctx, name)
+	return s.startProgram(name)
 }
 
 // runInstance owns one supervised process slot for the lifetime of the
@@ -147,13 +191,15 @@ func (s *Service) runInstance(
 	instanceName string,
 ) {
 
+	// doneCh is closed only after the bookkeeping is gone, so whoever waits
+	// on it (StopProgram, RestartProgram) sees the slot as free right away.
 	defer func() {
-		close(doneCh)
 		cancel()
 		s.mu.Lock()
 		delete(s.cancels, instanceName)
 		delete(s.done, instanceName)
 		s.mu.Unlock()
+		close(doneCh)
 		s.wg.Done()
 	}()
 
@@ -167,7 +213,11 @@ func (s *Service) runInstance(
 			retries = 0
 		}
 
-		s.logger.Info("%s: exited code=%d signal=%s", instanceName, exit.ExitCode, exit.Signal)
+		if domain.IsExpectedExitCode(program, exit.ExitCode) {
+			s.logger.Info("%s: exited (expected) code=%d", instanceName, exit.ExitCode)
+		} else {
+			s.logger.Error("%s: died unexpectedly code=%d signal=%s", instanceName, exit.ExitCode, exit.Signal)
+		}
 
 		if !domain.ShouldRestart(program, exit) {
 			state := domain.ProcessExited
@@ -235,6 +285,7 @@ func (s *Service) spawnAndWait(
 	case <-ctx.Done():
 		s.stopProcess(instanceName, process, program, exitCh)
 		s.updateInstance(instanceName, domain.ProcessStopped, 0, 0)
+		s.logger.Info("%s: stopped", instanceName)
 		return domain.ProcessExit{}, true, true, false
 	}
 
@@ -244,6 +295,7 @@ func (s *Service) spawnAndWait(
 	case <-ctx.Done():
 		s.stopProcess(instanceName, process, program, exitCh)
 		s.updateInstance(instanceName, domain.ProcessStopped, 0, 0)
+		s.logger.Info("%s: stopped", instanceName)
 		return domain.ProcessExit{}, true, true, reachedRunning
 	}
 }
@@ -324,8 +376,75 @@ func (s *Service) updateInstance(instanceName string, state domain.ProcessState,
 	}
 }
 
+// ReloadConfig reads the config file and reconciles it with the running
+// state: programs that were removed or whose spec changed are stopped (and
+// their instances forgotten), changed and new programs are registered, and
+// those with AutoStart are started. Unchanged programs are left untouched.
 func (s *Service) ReloadConfig(ctx context.Context) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.shutdown {
+		return domain.ErrShuttingDown
+	}
+
+	loaded, err := s.repository.Load(s.configPath)
+	if err != nil {
+		return err
+	}
+
+	next := make(map[string]domain.Program, len(loaded))
+	for _, p := range loaded {
+		next[p.Name] = p
+	}
+
+	s.mu.Lock()
+	var toStop, toStart []string
+	for name, old := range s.programs {
+		if p, ok := next[name]; !ok || !reflect.DeepEqual(old, p) {
+			toStop = append(toStop, name)
+		}
+	}
+	for name, p := range next {
+		if old, ok := s.programs[name]; (!ok || !reflect.DeepEqual(old, p)) && p.AutoStart {
+			toStart = append(toStart, name)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, name := range toStop {
+		s.logger.Info("%s: stopping (removed or changed in config)", name)
+		if err := s.stopProgram(ctx, name); err != nil && !errors.Is(err, domain.ErrProgramNotRunning) {
+			return fmt.Errorf("stopping %s: %w", name, err)
+		}
+		s.forgetInstances(name)
+	}
+
+	s.mu.Lock()
+	s.programs = next
+	s.mu.Unlock()
+	s.logger.Info("config loaded from %s (%d program(s))", s.configPath, len(next))
+
+	sort.Strings(toStart)
+	for _, name := range toStart {
+		s.logger.Info("%s: starting (autostart)", name)
+		if err := s.startProgram(name); err != nil {
+			return fmt.Errorf("starting %s: %w", name, err)
+		}
+	}
 	return nil
+}
+
+// forgetInstances drops the status records of every instance of name. It
+// must only be called once those instances have fully stopped.
+func (s *Service) forgetInstances(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for instanceName, inst := range s.instances {
+		if inst.ProgramName == name {
+			delete(s.instances, instanceName)
+		}
+	}
 }
 
 func (s *Service) GetStatus(ctx context.Context) ([]ProgramStatus, error) {
@@ -333,13 +452,23 @@ func (s *Service) GetStatus(ctx context.Context) ([]ProgramStatus, error) {
 	defer s.mu.Unlock()
 
 	var statuses []ProgramStatus
-	for _, inst := range s.instances {
-		statuses = append(statuses, ProgramStatus{
-			ProgramName:  inst.ProgramName,
-			InstanceName: inst.InstanceName,
-			State:        string(inst.State),
-			PID:          inst.PID,
-		})
+	for name, program := range s.programs {
+		for i := 0; i < program.NumProcs; i++ {
+			instanceName := instanceNameFor(name, i)
+			st := ProgramStatus{
+				ProgramName:  name,
+				InstanceName: instanceName,
+				State:        string(domain.ProcessStopped),
+			}
+			if inst, ok := s.instances[instanceName]; ok {
+				st.State = string(inst.State)
+				st.PID = inst.PID
+				st.ExitCode = inst.ExitCode
+				st.StartedAt = inst.StartedAt
+				st.Retries = inst.Retries
+			}
+			statuses = append(statuses, st)
+		}
 	}
 	sort.Slice(statuses, func(i, j int) bool {
 		return statuses[i].InstanceName < statuses[j].InstanceName
@@ -377,7 +506,12 @@ func (s *Service) publish(event Event) {
 	}
 }
 
+// Shutdown stops every instance and waits for them to exit. It waits for
+// any control operation in progress, and every later one is refused.
 func (s *Service) Shutdown() {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.shutdown = true
 	s.cancel()
 	s.wg.Wait()
 }

@@ -5,19 +5,27 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
-	"strings"
+	"sync"
 	"syscall"
 	"taskmaster/internal/processes/domain"
 )
 
-type Runner struct{}
+// Runner launches programs as child processes. umask is process-wide in
+// Unix, so mu serialises the "set umask, fork, restore umask" sequence
+// across concurrent Start calls.
+type Runner struct {
+	mu sync.Mutex
+}
 
 func NewRunner() *Runner {
 	return &Runner{}
 }
 
 func (r *Runner) Start(spec domain.Program, instanceName string) (domain.RuntimeProcess, error) {
-	parts := strings.Fields(spec.Cmd)
+	parts, err := splitCommand(spec.Cmd)
+	if err != nil {
+		return domain.RuntimeProcess{}, err
+	}
 	if len(parts) == 0 {
 		return domain.RuntimeProcess{}, fmt.Errorf("empty command")
 	}
@@ -36,31 +44,38 @@ func (r *Runner) Start(spec domain.Program, instanceName string) (domain.Runtime
 	}
 
 	// Umask
-	var umaskVal uint64
+	umaskVal := -1
 	if spec.Umask != "" {
-		var err error
-		umaskVal, err = strconv.ParseUint(spec.Umask, 8, 32)
+		v, err := strconv.ParseUint(spec.Umask, 8, 32)
 		if err != nil {
 			return domain.RuntimeProcess{}, fmt.Errorf("invalid umask: %s", spec.Umask)
 		}
+		umaskVal = int(v)
 	}
 	// Process groyp propio para poder matar todo el arbol
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
 
-	// Stdout/Stderr
-	if err := setupOutput(cmd, spec.Stdout, spec.Stderr); err != nil {
+	// Stdout/Stderr. The child gets its own copy of these descriptors at
+	// fork, so the parent's copies are closed once Start returns.
+	files, err := setupOutput(cmd, spec.Stdout, spec.Stderr)
+	defer closeAll(files)
+	if err != nil {
 		return domain.RuntimeProcess{}, err
 	}
 
-	//Aplicar umask lanzar, restaurar
-	if umaskVal > 0 {
-		oldUmask := syscall.Umask(int(umaskVal))
-		defer syscall.Umask(oldUmask)
+	// Aplicar umask, lanzar, restaurar (bajo lock: umask es global al proceso)
+	r.mu.Lock()
+	if umaskVal >= 0 {
+		oldUmask := syscall.Umask(umaskVal)
+		err = cmd.Start()
+		syscall.Umask(oldUmask)
+	} else {
+		err = cmd.Start()
 	}
-
-	if err := cmd.Start(); err != nil {
+	r.mu.Unlock()
+	if err != nil {
 		return domain.RuntimeProcess{}, err
 	}
 
@@ -81,7 +96,9 @@ func (r *Runner) Signal(process domain.RuntimeProcess, sig string) error {
 		return fmt.Errorf("unknown signal: %s", sig)
 	}
 
-	return cmd.Process.Signal(osSig)
+	// Negative pid: signal the whole process group (Setpgid in Start), so
+	// children spawned by the program (e.g. via sh -c) are reached too.
+	return syscall.Kill(-cmd.Process.Pid, osSig)
 }
 
 func (r *Runner) IsAlive(process domain.RuntimeProcess) bool {
@@ -117,20 +134,32 @@ func (r *Runner) Wait(process domain.RuntimeProcess) domain.ProcessExit {
 	return domain.ProcessExit{ExitCode: 0}
 }
 
-func setupOutput(cmd *exec.Cmd, stdout, stderr string) error {
+// setupOutput redirects stdout/stderr to the given files. An empty path
+// leaves the stream nil, which os/exec connects to /dev/null (discard).
+// It returns the opened files so the caller can close them.
+func setupOutput(cmd *exec.Cmd, stdout, stderr string) ([]*os.File, error) {
+	var files []*os.File
 	if stdout != "" {
 		f, err := os.OpenFile(stdout, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
-			return fmt.Errorf("stdout file: %w", err)
+			return files, fmt.Errorf("stdout file: %w", err)
 		}
+		files = append(files, f)
 		cmd.Stdout = f
 	}
 	if stderr != "" {
 		f, err := os.OpenFile(stderr, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
-			return fmt.Errorf("stderr file: %w", err)
+			return files, fmt.Errorf("stderr file: %w", err)
 		}
+		files = append(files, f)
 		cmd.Stderr = f
 	}
-	return nil
+	return files, nil
+}
+
+func closeAll(files []*os.File) {
+	for _, f := range files {
+		f.Close()
+	}
 }

@@ -1,11 +1,14 @@
 package application
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type Event struct {
-	Type    string
+	Type        string
 	ProgramName string
-	Message string
+	Message     string
 }
 
 type ProcessControlService interface {
@@ -22,6 +25,9 @@ type ProgramStatus struct {
 	InstanceName string
 	State        string
 	PID          int
+	ExitCode     int
+	StartedAt    time.Time
+	Retries      int
 }
 
 type Logger interface {

@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"taskmaster/internal/interfaces/cli"
 	"taskmaster/internal/processes/application"
 	"taskmaster/internal/processes/infrastructure/executor"
 	"taskmaster/internal/processes/infrastructure/logging"
@@ -44,30 +46,38 @@ func run() error {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
+	shell, err := cli.NewShell(service)
+	if err != nil {
+		return fmt.Errorf("failed to start control shell: %w", err)
+	}
+
+	// ctx se cancela con SIGINT/SIGTERM y cierra la shell.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	// SIGHUP para reload, SIGINT/SIGTERM para apagar limpio
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
 
-	done := make(chan struct{})
 	go func() {
 		for sig := range sigs {
 			switch sig {
 			case syscall.SIGHUP:
 				logger.Info("SIGHUP received, reloading config")
-				if err := service.ReloadConfig(context.TODO()); err != nil {
+				if err := service.ReloadConfig(ctx); err != nil {
 					logger.Error("reload failed: %v", err)
 				}
 			case syscall.SIGINT, syscall.SIGTERM:
-				logger.Info("shutting down")
-				close(done)
+				logger.Info("%v received", sig)
+				cancel()
 				return
 			}
 		}
 	}()
 
 	logger.Info("taskmaster started with config: %v", configPath)
-	//TODO iniciar shell interactiva (interface/cli)
-	// por ahora bloquea hasta recibir SIGINT/SIGTERM
-	<-done
+	shell.Run(ctx)
+	logger.Info("shutting down: stopping all programs")
 	return nil
 }
