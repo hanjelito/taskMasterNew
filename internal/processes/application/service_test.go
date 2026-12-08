@@ -324,3 +324,35 @@ func TestConcurrentControlNeverLosesProcesses(t *testing.T) {
 		t.Errorf("%d process(es) still alive after Shutdown", len(alive))
 	}
 }
+
+// TestRetriesResetOnceRunning kills a running instance more times than
+// startretries allows: since it reaches RUNNING each time, it must keep
+// being restarted and status must not accumulate retries.
+func TestRetriesResetOnceRunning(t *testing.T) {
+	s, runner, _ := newTestService(t, prog("web", "sleep 1", 1))
+
+	var lastPID int
+	for kill := 0; kill < 5; kill++ {
+		var st ProgramStatus
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			st = statusByInstance(t, s)["web-0"]
+			if st.State == string(domain.ProcessRunning) && st.PID != lastPID {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("kill %d: web-0 did not come back RUNNING, got %+v", kill, st)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if st.Retries != 0 {
+			t.Fatalf("kill %d: RUNNING instance reports %d retries, want 0", kill, st.Retries)
+		}
+		lastPID = st.PID
+
+		runner.mu.Lock()
+		p := runner.alive[st.PID]
+		runner.mu.Unlock()
+		_ = runner.Signal(domain.RuntimeProcess{PID: st.PID, Handle: p}, "KILL")
+	}
+}

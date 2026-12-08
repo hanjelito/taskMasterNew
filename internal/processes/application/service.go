@@ -366,6 +366,7 @@ func (s *Service) updateInstance(instanceName string, state domain.ProcessState,
 		inst.StartedAt = time.Now()
 	case domain.ProcessRunning:
 		inst.PID = pid
+		inst.Retries = 0 // successfully started: the retry budget is renewed
 	case domain.ProcessStopped, domain.ProcessExited, domain.ProcessFatal, domain.ProcessBackoff:
 		inst.PID = 0
 		inst.ExitCode = exitCode
